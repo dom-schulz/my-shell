@@ -6,10 +6,12 @@ shell-integration-features = no-cursor
 # Cmd+Option+arrows move between splits (Ghostty's macOS default; on Linux,
 # keyd sends Super+Alt for left Alt + left Super). Cmd+arrows stay free for
 # line navigation.
-keybind = super+alt+arrow_left=goto_split:left
-keybind = super+alt+arrow_right=goto_split:right
-keybind = super+alt+arrow_up=goto_split:up
-keybind = super+alt+arrow_down=goto_split:down
+# performable: with no split in that direction, the key goes to the program instead,
+# so the same keys move between wk's tmux panes (wk/tmux.conf).
+keybind = performable:super+alt+arrow_left=goto_split:left
+keybind = performable:super+alt+arrow_right=goto_split:right
+keybind = performable:super+alt+arrow_up=goto_split:up
+keybind = performable:super+alt+arrow_down=goto_split:down
 
 # Option+Backspace deletes the previous word (keyd sends Ctrl+Backspace on Linux).
 keybind = ctrl+backspace=text:\x17

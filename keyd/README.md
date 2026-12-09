@@ -29,7 +29,7 @@ behave more like a Mac keyboard while leaving right Alt unchanged.
 - Left Alt + Left/Right jumps to the start/end of the line, Up/Down to the
   top/bottom of the document; add Shift to select. Left Alt + Backspace
   deletes to the start of the line.
-- Left Alt + Left Super + arrows move between Ghostty splits.
+- Left Alt + Left Super + arrows move between Ghostty splits and wk panes.
 - Left Alt + 1-9 selects tabs (9 jumps to the last tab).
 - Right Alt, left Ctrl, and Fn are not remapped.
 
