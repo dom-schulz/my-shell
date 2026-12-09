@@ -140,10 +140,12 @@ Shared aliases and functions live in `zsh/aliases.zsh`. nixos-config reads that 
 | `wk branch <branch>` | Claude left, diff right | only with `--up` |
 | `wk pr [number]` | diff left, PR discussion top right, Claude bottom right | only with `--up` |
 
-Running the same command again reopens the workspace. `wk ls` lists them and
-`wk rm <name>` removes one. Cmd+Option+arrows move between its panes and Ghostty
-splits alike (see the `performable:` bindings in `ghostty`); tmux keys use `Ctrl+B`
-(`z` zoom, `s` switch workspace, `d` leave it running).
+Each workspace lives in its own Ghostty tab. Closing the tab ends it: the panes
+close and a worktree's app stack is stopped with `docker compose down` (logged to
+`~/.local/state/wk/closed.log`). The worktree, branch and database stay, so the same
+command reopens it; `wk rm <name>` deletes them. `wk ls` lists worktrees and open
+workspaces. Cmd+Option+arrows move between its panes and Ghostty splits alike (see
+the `performable:` bindings in `ghostty`); `Ctrl+B z` zooms a pane.
 
 Repo-specific behaviour goes in `wk/repos/<repo folder name>.sh`, which can set
 `WK_UP`, `WK_DIFF`, `WK_CLAUDE` or replace `wk_create`/`wk_remove`.

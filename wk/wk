@@ -12,7 +12,9 @@ wk pr [number] [--up]       a PR in a worktree,                     diff | discu
 wk ls                       open workspaces and this repo's worktrees
 wk rm <worktree name>       remove a worktree and close its workspace
 
-Running the same command again reopens the workspace where you left it.
+Closing the Ghostty tab ends the workspace: its panes close and, for a worktree, its
+app stack is stopped (docker compose down). The worktree, its branch and its database
+stay, so running the same command again reopens it.
 USAGE
 }
 
@@ -58,6 +60,13 @@ wk_create() {
       cp "$main/$f" "$2/$f"
     fi
   done
+}
+
+# wk_stop <path>: stop the worktree's app when its workspace closes. Keeps its data.
+wk_stop() {
+  if has_compose "$1" && command -v docker >/dev/null 2>&1; then
+    (cd "$1" && docker compose down --remove-orphans)
+  fi
 }
 
 # wk_remove <name> <path>
@@ -140,16 +149,21 @@ open_workspace() { # <path> <pr number or empty> <start app: 0|1>
     fi
     run_in "$claude" "$WK_CLAUDE"
     tm select-pane -t "$claude"
+    # Remember the path, so the session-closed hook knows what to stop.
+    mkdir -p "$WK_STATE"
+    printf '%s\n%s\n' "$path" "$main" > "$WK_STATE/$session"
+    tm set-hook -g session-closed "run-shell -b '\"$WK_HOME/wk\" _closed \"#{hook_session_name}\"'"
   fi
   [ "$up" = 1 ] && start_app "$session" "$path"
 
   if [ -n "${WK_NO_ATTACH:-}" ] || [ ! -t 1 ]; then
     say "workspace $session is ready"
-  elif [ -n "${TMUX:-}" ] && [ "$(basename "${TMUX%%,*}")" = wk ]; then
-    tm switch-client -t "=$session"
   else
+    # Closing the tab (or Ctrl+B d) detaches the last client, which ends the session.
+    # Set once attached: tmux ends an unattached session as soon as this is on.
     unset TMUX
-    exec tmux -L wk -f "$WK_HOME/tmux.conf" attach-session -t "=$session"
+    exec tmux -L wk -f "$WK_HOME/tmux.conf" attach-session -t "=$session" \; \
+      set-option -t "=$session:" destroy-unattached on
   fi
 }
 
@@ -165,9 +179,27 @@ create() { # <name> <branch> <base or empty>; sets $path
   [ -d "$path" ] || die "expected a worktree at $path"
 }
 
+WK_STATE="${XDG_STATE_HOME:-$HOME/.local/state}/wk"
+
 # ---- Commands ----
 cmd=${1:-}
 [ $# -gt 0 ] && shift
+
+# _closed <session>: run by tmux's session-closed hook, outside any repo.
+if [ "$cmd" = _closed ]; then
+  session=${1:-}
+  case "$session" in ''|*/*|.*) exit 0 ;; esac
+  [ -f "$WK_STATE/$session" ] || exit 0
+  { read -r path; read -r main; } < "$WK_STATE/$session"
+  rm -f "$WK_STATE/$session"
+  # Only worktrees: the main checkout's stack (and anything shared with it) stays up.
+  case "$path" in "$main"/.claude/worktrees/*) ;; *) exit 0 ;; esac
+  [ -d "$path" ] || exit 0
+  # shellcheck disable=SC1090
+  [ -f "$WK_HOME/repos/$(basename "$main").sh" ] && . "$WK_HOME/repos/$(basename "$main").sh"
+  { echo "$(date) $session: stopping $path"; wk_stop "$path"; } >> "$WK_STATE/closed.log" 2>&1
+  exit 0
+fi
 case "$cmd" in
   ''|-h|--help|help) usage; exit 0 ;;
   new|branch|pr|ls|rm) ;;
@@ -186,6 +218,11 @@ while [ $# -gt 0 ]; do
 done
 
 need git; need tmux
+case "$cmd" in new|branch|pr)
+  if [ -n "${TMUX:-}" ] && [ "$(basename "${TMUX%%,*}")" = wk ]; then
+    die "you're inside a wk workspace; open a new Ghostty tab (Cmd+T) and run it there"
+  fi
+esac
 common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "not inside a git repo"
 main=$(dirname "$common")
 repo=$(slug "$(basename "$main")")
