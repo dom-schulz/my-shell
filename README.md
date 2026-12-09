@@ -129,3 +129,29 @@ Mac-like shortcuts for the built-in Ubuntu laptop keyboard.
 
 `.zshrc` is the macOS/Ubuntu entry point: oh-my-zsh, then `zsh/aliases.zsh`, then syntax highlighting.
 Shared aliases and functions live in `zsh/aliases.zsh`. nixos-config reads that file (plus `claude/statusline.sh` and the Ghostty config) as a flake input, so add new aliases there.
+
+## wk
+
+`wk` opens a git worktree with Claude and a diff side by side, in tmux:
+
+| Command | Panes | App |
+|---|---|---|
+| `wk new <name>` | Claude left, diff right | starts (`--no-up` to skip) |
+| `wk branch <branch>` | Claude left, diff right | only with `--up` |
+| `wk pr [number]` | diff left, PR discussion top right, Claude bottom right | only with `--up` |
+
+Running the same command again reopens the workspace. `wk ls` lists them and
+`wk rm <name>` removes one. Cmd+Option+arrows move between its panes and Ghostty
+splits alike (see the `performable:` bindings in `ghostty`); tmux keys use `Ctrl+B`
+(`z` zoom, `s` switch workspace, `d` leave it running).
+
+Repo-specific behaviour goes in `wk/repos/<repo folder name>.sh`, which can set
+`WK_UP`, `WK_DIFF`, `WK_CLAUDE` or replace `wk_create`/`wk_remove`.
+`wk/repos/deepdive.sh` hands worktrees to `ddwt`.
+
+### Setup
+
+- **macOS:** `brew install tmux gh`, `cargo install octorus` (or `brew install rust` first),
+  then `gh auth login`. `.zshrc` sources `zsh/aliases.zsh`, which defines `wk`.
+- **NixOS:** nixos-config installs `wk`, `tmux` and `gh` from this repo as a flake input.
+  Install octorus there too, then run `gh auth login` once.

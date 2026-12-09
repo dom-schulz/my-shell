@@ -1,0 +1,274 @@
+#!/usr/bin/env bash
+# wk: one command from "this branch / this PR" to a ready workspace.
+# Works in any git repo. Repo-specific behaviour lives in repos/<repo folder name>.sh.
+# Kept compatible with macOS's bash 3.2.
+set -euo pipefail
+
+usage() {
+  cat <<'USAGE'
+wk new <name> [--no-up]     new worktree and branch, start the app, claude | diff
+wk branch <branch> [--up]   existing branch in a worktree,          claude | diff
+wk pr [number] [--up]       a PR in a worktree,                     diff | discussion / claude
+wk ls                       open workspaces and this repo's worktrees
+wk rm <worktree name>       remove a worktree and close its workspace
+
+Running the same command again reopens the workspace where you left it.
+USAGE
+}
+
+die() { echo "wk: $*" >&2; exit 1; }
+say() { echo "wk: $*"; }
+need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not installed or not on PATH"; }
+
+self="${BASH_SOURCE[0]}"
+while [ -L "$self" ]; do
+  target=$(readlink "$self")
+  case "$target" in /*) self=$target ;; *) self="$(dirname "$self")/$target" ;; esac
+done
+WK_HOME=$(cd "$(dirname "$self")" && pwd)
+
+# ---- Defaults a repo file can override ----
+# Commands are typed into panes, so quitting a tool leaves you at a normal prompt.
+WK_CLAUDE="claude"
+WK_DIFF="or --local --auto-focus"
+WK_DIFF_PR="or --pr %s"                 # %s = PR number
+WK_DISCUSSION="gh pr view %s --comments"
+WK_UP=""                                # empty = docker compose up -d if there's a compose file
+
+has_compose() {
+  local f
+  for f in compose.yml compose.yaml docker-compose.yml docker-compose.yaml; do
+    [ -f "$1/$f" ] && return 0
+  done
+  return 1
+}
+
+# wk_create <name> <path> <branch> <base>: make the worktree, without starting the app.
+# <base> is set when the branch is new, empty when the branch already exists.
+wk_create() {
+  if [ -n "$4" ]; then
+    git worktree add --no-track -b "$3" "$2" "$4"
+  else
+    git worktree add "$2" "$3"
+  fi
+  local f
+  for f in .env .claude/settings.local.json CLAUDE.local.md; do
+    if [ -f "$main/$f" ] && [ ! -e "$2/$f" ]; then
+      mkdir -p "$(dirname "$2/$f")"
+      cp "$main/$f" "$2/$f"
+    fi
+  done
+}
+
+# wk_remove <name> <path>
+wk_remove() {
+  [ -z "$(git -C "$2" status --porcelain)" ] || die "$2 has uncommitted changes; commit or stash them first"
+  if has_compose "$2" && command -v docker >/dev/null 2>&1; then
+    (cd "$2" && docker compose down --remove-orphans) || die "docker compose down failed; nothing removed"
+  fi
+  git worktree remove "$2"
+}
+
+# ---- Git helpers ----
+slug() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | tr -cs 'a-z0-9' '-' | sed 's/^-*//' | cut -c1-30 | sed 's/-*$//'
+}
+
+has_branch() { git show-ref --verify --quiet "refs/heads/$1"; }
+
+# Where a branch is checked out, if anywhere.
+path_of_branch() {
+  git worktree list --porcelain | awk -v want="branch refs/heads/$1" '
+    /^worktree / { path = substr($0, 10) }
+    $0 == want   { print path; exit }'
+}
+
+default_base() {
+  git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null && return
+  if git show-ref --verify --quiet refs/remotes/origin/main; then echo origin/main
+  elif git show-ref --verify --quiet refs/remotes/origin/master; then echo origin/master
+  else echo HEAD; fi
+}
+
+# fetch_branch <branch>: create or fast-forward the local branch. Never rewrites local commits.
+fetch_branch() {
+  if git fetch --quiet origin "$1:$1" 2>/dev/null; then
+    git branch --quiet --set-upstream-to="origin/$1" "$1" 2>/dev/null || true
+  elif has_branch "$1"; then
+    say "couldn't fast-forward $1 from origin; using your local copy"
+  else
+    die "no branch '$1' locally or on origin"
+  fi
+}
+
+# ---- Workspace (tmux on its own server, so it ignores and never affects ~/.tmux.conf) ----
+tm() { tmux -L wk -f "$WK_HOME/tmux.conf" "$@"; }
+
+run_in() { tm send-keys -t "$1" -l "$2"; tm send-keys -t "$1" Enter; }
+
+start_app() { # <session> <path>
+  local cmd=$WK_UP pane
+  if [ -z "$cmd" ]; then
+    has_compose "$2" || { say "no compose file and no WK_UP for this repo; not starting an app"; return; }
+    cmd="docker compose up -d"
+  fi
+  pane=$(tm new-window -d -P -F '#{pane_id}' -t "=$1:" -n app -c "$2")
+  run_in "$pane" "$cmd"
+}
+
+open_workspace() { # <path> <pr number or empty> <start app: 0|1>
+  local path=$1 pr=$2 up=$3 session first right bottom claude cols lines
+  session="$repo-$(slug "$(basename "$path")")"
+  [ "$path" = "$main" ] && session="$repo-main"
+  # A PR gets its own layout even if the branch is already open in the other one.
+  if [ -n "$pr" ] && [ "$(basename "$path")" != "pr-$pr" ]; then session="$session-pr-$pr"; fi
+
+  if ! tm has-session -t "=$session" 2>/dev/null; then
+    cols=$(tput cols 2>/dev/null || echo 200); lines=$(tput lines 2>/dev/null || echo 50)
+    first=$(tm new-session -d -P -F '#{pane_id}' -s "$session" -n work -c "$path" -x "$cols" -y "$lines")
+    right=$(tm split-window -h -P -F '#{pane_id}' -t "$first" -c "$path")
+    if [ -n "$pr" ]; then
+      bottom=$(tm split-window -v -P -F '#{pane_id}' -t "$right" -c "$path")
+      # shellcheck disable=SC2059
+      run_in "$first" "$(printf "$WK_DIFF_PR" "$pr")"
+      # shellcheck disable=SC2059
+      run_in "$right" "$(printf "$WK_DISCUSSION" "$pr")"
+      claude=$bottom
+    else
+      run_in "$right" "$WK_DIFF"
+      claude=$first
+    fi
+    run_in "$claude" "$WK_CLAUDE"
+    tm select-pane -t "$claude"
+  fi
+  [ "$up" = 1 ] && start_app "$session" "$path"
+
+  if [ -n "${WK_NO_ATTACH:-}" ] || [ ! -t 1 ]; then
+    say "workspace $session is ready"
+  elif [ -n "${TMUX:-}" ] && [ "$(basename "${TMUX%%,*}")" = wk ]; then
+    tm switch-client -t "=$session"
+  else
+    unset TMUX
+    exec tmux -L wk -f "$WK_HOME/tmux.conf" attach-session -t "=$session"
+  fi
+}
+
+create() { # <name> <branch> <base or empty>; sets $path
+  path="$main/.claude/worktrees/$1"
+  [ ! -e "$path" ] || die "$path already exists (on another branch?)"
+  # Local-only ignore, so the worktree folder never shows up in git status.
+  if ! git check-ignore -q .claude/worktrees/x; then
+    mkdir -p "$(git rev-parse --git-common-dir)/info"
+    echo '.claude/worktrees/' >> "$(git rev-parse --git-common-dir)/info/exclude"
+  fi
+  wk_create "$1" "$path" "$2" "$3" || die "couldn't create the worktree"
+  [ -d "$path" ] || die "expected a worktree at $path"
+}
+
+# ---- Commands ----
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+case "$cmd" in
+  ''|-h|--help|help) usage; exit 0 ;;
+  new|branch|pr|ls|rm) ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+arg="" up=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --up) up=1 ;;
+    --no-up) up=0 ;;
+    -*) die "unknown option $1" ;;
+    *) [ -z "$arg" ] || die "unexpected argument $1"; arg=$1 ;;
+  esac
+  shift
+done
+
+need git; need tmux
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "not inside a git repo"
+main=$(dirname "$common")
+repo=$(slug "$(basename "$main")")
+cd "$main"
+# shellcheck disable=SC1090
+[ -f "$WK_HOME/repos/$(basename "$main").sh" ] && . "$WK_HOME/repos/$(basename "$main").sh"
+
+case "$cmd" in new|branch|pr)
+  command -v "${WK_DIFF%% *}" >/dev/null 2>&1 || say "warning: '${WK_DIFF%% *}' isn't installed, so the diff pane will fail (see my-shell's README)"
+  command -v "${WK_CLAUDE%% *}" >/dev/null 2>&1 || say "warning: '${WK_CLAUDE%% *}' isn't installed, so the Claude pane will fail"
+esac
+
+case "$cmd" in
+  new)
+    [ -n "$arg" ] || die "usage: wk new <name>"
+    git check-ref-format --branch "$arg" >/dev/null 2>&1 || die "'$arg' isn't a valid branch name"
+    existing=$(path_of_branch "$arg")
+    if [ -n "$existing" ]; then
+      say "$arg already exists; reopening it"
+      open_workspace "$existing" "" "${up:-0}"
+    else
+      has_branch "$arg" && die "branch $arg already exists; use: wk branch $arg"
+      if git remote get-url origin >/dev/null 2>&1; then
+        git fetch --quiet origin || say "couldn't fetch origin; branching from what's here"
+      fi
+      create "$(slug "$arg")" "$arg" "$(default_base)"
+      open_workspace "$path" "" "${up:-1}"
+    fi
+    ;;
+  branch)
+    [ -n "$arg" ] || die "usage: wk branch <branch>"
+    path=$(path_of_branch "$arg")
+    if [ -z "$path" ]; then
+      fetch_branch "$arg"
+      create "$(slug "$arg")" "$arg" ""
+    fi
+    open_workspace "$path" "" "${up:-0}"
+    ;;
+  pr)
+    need gh
+    if [ -z "$arg" ]; then
+      gh pr list
+      printf 'PR number: '; read -r arg
+    fi
+    arg=${arg#\#}
+    case "$arg" in ''|*[!0-9]*) die "PR must be a number" ;; esac
+    info=$(gh pr view "$arg" --json headRefName,isCrossRepository -q '"\(.isCrossRepository) \(.headRefName)"') \
+      || die "couldn't read PR $arg"
+    branch=${info#* }
+    if [ "${info%% *}" = true ]; then # from a fork: its branch isn't on origin
+      branch="pr-$arg"
+      path=$(path_of_branch "$branch")
+      [ -n "$path" ] || git fetch --quiet origin "pull/$arg/head:$branch" || die "couldn't fetch PR $arg"
+    else
+      path=$(path_of_branch "$branch")
+      [ -n "$path" ] || fetch_branch "$branch"
+    fi
+    if [ -n "$path" ]; then
+      say "$branch is already checked out at $path; using it as is (git pull there for new commits)"
+    else
+      create "pr-$arg" "$branch" ""
+    fi
+    open_workspace "$path" "$arg" "${up:-0}"
+    ;;
+  ls)
+    echo "Open workspaces:"
+    tm list-sessions -F '  #{session_name}' 2>/dev/null || echo "  none"
+    echo "Worktrees of $repo:"
+    git worktree list | sed 's/^/  /'
+    ;;
+  rm)
+    [ -n "$arg" ] || die "usage: wk rm <worktree name> (see: wk ls)"
+    case "$arg" in *[!a-z0-9-]*) die "use the worktree's folder name, as shown by: wk ls" ;; esac
+    path="$main/.claude/worktrees/$arg"
+    [ -d "$path" ] || die "no worktree at $path"
+    wk_remove "$arg" "$path" || die "not removed"
+    say "removed $arg"
+    # Last, because this may be the session we're running in.
+    tm list-sessions -F '#{session_name}' 2>/dev/null | while read -r s; do
+      case "$s" in
+        "$repo-$arg") echo "$s" ;;
+        "$repo-$arg-pr-"*) case "${s#"$repo-$arg-pr-"}" in *[!0-9]*) ;; *) echo "$s" ;; esac ;;
+      esac
+    done | while read -r s; do tm kill-session -t "=$s"; done
+    ;;
+esac

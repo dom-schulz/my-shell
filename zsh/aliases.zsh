@@ -290,3 +290,16 @@ if [[ -n "$DKRV_PROJECT" ]]; then
   autoload -Uz add-zsh-hook
   add-zsh-hook precmd _dkrv_prompt
 fi
+
+# ---- wk ----
+# nixos-config installs wk from the pinned flake input, so it always matches the
+# Ghostty config there. Elsewhere (macOS), run it from this checkout.
+(( $+commands[wk] )) || alias wk="$MY_SHELL_DIR/wk/wk"
+
+# Ghostty passes Cmd+Option+arrows on when there's no split to move to; ignore them at the prompt.
+if [[ -o zle ]]; then
+  _ignore_key() { :; }
+  zle -N _ignore_key
+  for _key in A B C D; do bindkey "\e[1;11$_key" _ignore_key; done
+  unset _key
+fi
