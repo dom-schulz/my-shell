@@ -136,19 +136,23 @@ Shared aliases and functions live in `zsh/aliases.zsh`. nixos-config reads that 
 
 | Command | Panes | App |
 |---|---|---|
-| `wk new <name>` | Claude left, diff right | starts (`--no-up` to skip) |
-| `wk branch <branch>` | Claude left, diff right | only with `--up` |
-| `wk pr [number]` | diff left, PR discussion top right, Claude bottom right | only with `--up` |
+| `wk new NAME` | Claude left, diff right | starts (`--no-up` to skip) |
+| `wk branch [BRANCH]` | Claude left, diff right | only with `--up` |
+| `wk pr [PR]` | diff left, PR discussion top right, Claude bottom right | only with `--up` |
+
+Leave out BRANCH or PR to pick from a list; `wk help COMMAND` explains each one.
+PR can be `123`, `#123` or a PR link. In the PR discussion pane, `q` reloads the PR.
 
 Each workspace lives in its own Ghostty tab. Closing the tab ends it: the panes
 close and a worktree's app stack is stopped with `docker compose down` (logged to
 `~/.local/state/wk/closed.log`). The worktree, branch and database stay, so the same
-command reopens it; `wk rm <name>` deletes them. `wk ls` lists worktrees and open
+command reopens it; `wk rm NAME` deletes them. `wk ls` lists worktrees and open
 workspaces. Cmd+Option+arrows move between its panes and Ghostty splits alike (see
 the `performable:` bindings in `ghostty`); `Ctrl+B z` zooms a pane.
 
 Repo-specific behaviour goes in `wk/repos/<repo folder name>.sh`, which can set
-`WK_UP`, `WK_DIFF`, `WK_CLAUDE` or replace `wk_create`/`wk_remove`.
+`WK_UP`, `WK_DIFF`, `WK_CLAUDE`, or define `wk_check_name`, `wk_create`, `wk_stop`
+and `wk_remove`.
 `wk/repos/deepdive.sh` hands worktrees to `ddwt`.
 
 ### Setup

@@ -6,11 +6,14 @@ set -euo pipefail
 
 usage() {
   cat <<'USAGE'
-wk new <name> [--no-up]     new worktree and branch, start the app, claude | diff
-wk branch <branch> [--up]   existing branch in a worktree,          claude | diff
-wk pr [number] [--up]       a PR in a worktree,                     diff | discussion / claude
-wk ls                       open workspaces and this repo's worktrees
-wk rm <worktree name>       remove a worktree and close its workspace
+wk new NAME [--no-up]      new branch NAME in a worktree, start the app, Claude | diff
+wk branch [BRANCH] [--up]  an existing branch in a worktree,          Claude | diff
+wk pr [PR] [--up]          a pull request in a worktree,     diff | discussion / Claude
+wk ls                      this repo's worktrees and open workspaces
+wk rm [NAME] [--yes]       remove a worktree, its app and (deepdive) its database
+
+Leave out BRANCH, PR or NAME to pick from a list. `wk help pr` (or `wk pr --help`)
+explains one command. Examples: wk new fix-loans · wk pr 123 · wk branch feat/export
 
 Closing the Ghostty tab ends the workspace: its panes close and, for a worktree, its
 app stack is stopped (docker compose down). The worktree, its branch and its database
@@ -18,7 +21,12 @@ stay, so running the same command again reopens it.
 USAGE
 }
 
-die() { echo "wk: $*" >&2; exit 1; }
+# die MESSAGE [HINT...]: the message, then each hint on its own indented line.
+die() {
+  echo "wk: $1" >&2
+  [ $# -gt 1 ] && shift && printf '    %s\n' "$@" >&2
+  exit 1
+}
 say() { echo "wk: $*"; }
 need() { command -v "$1" >/dev/null 2>&1 || die "'$1' is not installed or not on PATH"; }
 
@@ -34,7 +42,8 @@ WK_HOME=$(cd "$(dirname "$self")" && pwd)
 WK_CLAUDE="claude"
 WK_DIFF="or --local --auto-focus"
 WK_DIFF_PR="or --pr %s"                 # %s = PR number
-WK_DISCUSSION="gh pr view %s --comments"
+# q in the pager reloads the PR (new comments, edits); typing q again at the prompt stops.
+WK_DISCUSSION="while :; do gh pr view %s --comments; echo; printf 'Enter to reload, q then Enter to stop: '; read -r k; [ \"\$k\" = q ] && break; done"
 WK_UP=""                                # empty = docker compose up -d if there's a compose file
 
 has_compose() {
@@ -200,19 +209,168 @@ if [ "$cmd" = _closed ]; then
   { echo "$(date) $session: stopping $path"; wk_stop "$path"; } >> "$WK_STATE/closed.log" 2>&1
   exit 0
 fi
+cmd_usage() {
+  case "$1" in
+    new) cat <<'U'
+Usage: wk new NAME [--no-up]
+
+Creates branch NAME from origin's default branch in a new worktree, starts the
+app and opens Claude | diff. If NAME is already open in a worktree, reopens it.
+Without NAME, asks for one.
+  --no-up   don't start the app
+Example: wk new fix-loans
+U
+    ;;
+    branch) cat <<'U'
+Usage: wk branch [BRANCH] [--up]
+
+Opens an existing branch (local or on origin) in a worktree with Claude | diff.
+Without BRANCH, lists recent branches to pick from.
+  --up      also start the app
+Example: wk branch feat/loans-export
+U
+    ;;
+    pr) cat <<'U'
+Usage: wk pr [PR] [--up]
+
+Opens a pull request in a worktree: diff | PR discussion / Claude.
+PR is a number (123 or #123) or a link to a PR in this repo.
+Without PR, lists open PRs to pick from.
+  --up      also start the app
+Example: wk pr 123
+U
+    ;;
+    ls) cat <<'U'
+Usage: wk ls
+
+Lists this repo's worktrees and every open wk workspace.
+U
+    ;;
+    rm) cat <<'U'
+Usage: wk rm [NAME] [--yes]
+
+Removes the worktree NAME (its folder name, as `wk ls` shows): stops its app,
+closes its workspace and deletes the worktree. In deepdive, ddwt rm also drops
+its database and deletes the branch if every commit is pushed.
+Without NAME, lists worktrees to pick from. Asks before removing.
+  --yes     don't ask
+Example: wk rm fix-loans
+U
+    ;;
+  esac
+}
+
+can_ask() { [ -t 0 ] && [ -t 2 ]; }
+
+# choose PROMPT ITEMS: ITEMS is one "value<TAB>label" per line. Shows them numbered
+# and prints the chosen value: a number from the list or an exact value. Empty = cancel.
+choose() {
+  local prompt=$1 items=$2 n answer value
+  n=$(printf '%s\n' "$items" | grep -c .)
+  printf '%s\n' "$items" | awk -F '\t' '{ printf "  %2d  %s\n", NR, ($2 == "" ? $1 : $2) }' >&2
+  while :; do
+    printf '%s [1-%d, Enter to cancel]: ' "$prompt" "$n" >&2
+    read -r answer || return 1
+    [ -n "$answer" ] || return 1
+    case "$answer" in
+      *[!0-9]*) ;;
+      *) if [ "$answer" -ge 1 ] && [ "$answer" -le "$n" ]; then
+           printf '%s\n' "$items" | sed -n "${answer}p" | cut -f1
+           return 0
+         fi ;;
+    esac
+    value=$(printf '%s\n' "$items" | awk -F '\t' -v a="$answer" '$1 == a { print $1; exit }')
+    [ -n "$value" ] && { echo "$value"; return 0; }
+    echo "    '$answer' isn't in the list: type a number from 1 to $n." >&2
+  done
+}
+
+# Branch names, local and on origin, most recently committed first.
+all_branches() {
+  git for-each-ref --sort=-committerdate --format='%(refname)' refs/heads refs/remotes/origin |
+    sed -e 's#^refs/heads/##' -e 's#^refs/remotes/origin/##' | grep -vx HEAD | awk '!seen[$0]++'
+}
+
+similar_branches() { all_branches | { grep -iF -- "$1" || true; } | head -5 | paste -sd ' ' - | sed 's/ /, /g'; }
+
+branch_missing() {
+  local similar
+  similar=$(similar_branches "$1")
+  if [ -n "$similar" ]; then
+    die "no branch '$1' here or on origin" "similar: $similar" "or run 'wk branch' to pick from a list"
+  fi
+  die "no branch '$1' here or on origin" "run 'wk branch' to pick from a list, or 'wk new $1' to create it"
+}
+
+# new_name_problem NAME: prints why NAME can't be a new branch, or nothing.
+new_name_problem() {
+  case "$1" in
+    -*) echo "'$1' starts with '-'; branch names can't" ; return ;;
+    *' '*) echo "'$1' has a space; use '-' instead, e.g. $(slug "$1")"; return ;;
+  esac
+  git check-ref-format --branch "$1" >/dev/null 2>&1 || {
+    echo "'$1' isn't a valid branch name; try: $(slug "$1")"; return; }
+  if has_branch "$1" || git show-ref --verify --quiet "refs/remotes/origin/$1"; then
+    echo "branch '$1' already exists; open it with: wk branch $1"; return
+  fi
+  local folder
+  folder="$main/.claude/worktrees/$(slug "$1")"
+  [ ! -e "$folder" ] || { echo "there's already a worktree at $folder; pick another name"; return; }
+  if command -v wk_check_name >/dev/null 2>&1; then wk_check_name "$1"; fi
+}
+
+# pr_number ARG: prints the PR number from 123, #123 or a link to a PR in this repo.
+pr_number() {
+  local a=$1 parsed here
+  case "$a" in
+    *github.com/*)
+      parsed=$(printf '%s' "$a" | sed -nE 's#^(https?://)?(www\.)?github\.com/([^/]+/[^/]+)/pull/([0-9]+)([/?#].*)?$#\3 \4#p')
+      [ -n "$parsed" ] || die "'$a' isn't a link to a pull request" "expected something like https://github.com/OWNER/REPO/pull/123"
+      here=$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null || true)
+      if [ -n "$here" ] && [ "$(printf '%s' "${parsed% *}" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$here" | tr '[:upper:]' '[:lower:]')" ]; then
+        die "that PR is in ${parsed% *}, but this repo is $here" "cd into a checkout of ${parsed% *} first"
+      fi
+      echo "${parsed#* }"
+      ;;
+    *)
+      a=${a#\#}
+      case "$a" in
+        ''|*[!0-9]*|0*) die "'$1' isn't a PR number" "use a number (123 or #123) or a PR link, or run 'wk pr' to pick from open PRs" ;;
+      esac
+      echo "$a"
+      ;;
+  esac
+}
+
 case "$cmd" in
-  ''|-h|--help|help) usage; exit 0 ;;
+  ''|-h|--help) usage; exit 0 ;;
+  help)
+    case "${1:-}" in
+      '') usage ;;
+      new|branch|pr|ls|rm) cmd_usage "$1" ;;
+      *) die "no command '$1'" "commands: new, branch, pr, ls, rm" ;;
+    esac
+    exit 0 ;;
   new|branch|pr|ls|rm) ;;
-  *) usage >&2; exit 2 ;;
+  *[!0-9]*) die "unknown command '$cmd'" "commands: new, branch, pr, ls, rm (run 'wk' for a summary)" ;;
+  *) die "unknown command '$cmd'" "to open PR $cmd: wk pr $cmd" ;;
 esac
 
-arg="" up=""
+arg="" up="" yes=""
 while [ $# -gt 0 ]; do
-  case "$1" in
-    --up) up=1 ;;
-    --no-up) up=0 ;;
-    -*) die "unknown option $1" ;;
-    *) [ -z "$arg" ] || die "unexpected argument $1"; arg=$1 ;;
+  case "$cmd:$1" in
+    *:-h|*:--help) cmd_usage "$cmd"; exit 0 ;;
+    new:--no-up) up=0 ;;
+    branch:--up|pr:--up) up=1 ;;
+    rm:--yes|rm:-y) yes=1 ;;
+    new:--up) die "wk new starts the app already" "use --no-up to skip it" ;;
+    branch:--no-up|pr:--no-up) die "wk $cmd doesn't start the app unless you add --up" ;;
+    *:-*) die "wk $cmd has no option $1" "see: wk help $cmd" ;;
+    ls:*) die "wk ls takes nothing after it" ;;
+    *)
+      [ -n "$1" ] || { shift; continue; }
+      [ -z "$arg" ] || die "wk $cmd takes one argument, but got '$arg' and '$1'" "see: wk help $cmd"
+      arg=$1 ;;
   esac
   shift
 done
@@ -220,10 +378,11 @@ done
 need git; need tmux
 case "$cmd" in new|branch|pr)
   if [ -n "${TMUX:-}" ] && [ "$(basename "${TMUX%%,*}")" = wk ]; then
-    die "you're inside a wk workspace; open a new Ghostty tab (Cmd+T) and run it there"
+    die "you're inside a wk workspace" "open a new Ghostty tab (Cmd+T) and run it there"
   fi
 esac
-common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) || die "not inside a git repo"
+common=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null) ||
+  die "$(pwd) isn't inside a git repo" "cd into a project first"
 main=$(dirname "$common")
 repo=$(slug "$(basename "$main")")
 cd "$main"
@@ -237,25 +396,45 @@ esac
 
 case "$cmd" in
   new)
-    [ -n "$arg" ] || die "usage: wk new <name>"
-    git check-ref-format --branch "$arg" >/dev/null 2>&1 || die "'$arg' isn't a valid branch name"
-    existing=$(path_of_branch "$arg")
-    if [ -n "$existing" ]; then
-      say "$arg already exists; reopening it"
+    existing=$([ -z "$arg" ] || path_of_branch "$arg")
+    if [ -n "$existing" ] && [ "$existing" != "$main" ]; then
+      say "$arg is already in a worktree; reopening it"
       open_workspace "$existing" "" "${up:-0}"
-    else
-      has_branch "$arg" && die "branch $arg already exists; use: wk branch $arg"
-      if git remote get-url origin >/dev/null 2>&1; then
-        git fetch --quiet origin || say "couldn't fetch origin; branching from what's here"
-      fi
-      create "$(slug "$arg")" "$arg" "$(default_base)"
-      open_workspace "$path" "" "${up:-1}"
+      exit 0
     fi
+    if git remote get-url origin >/dev/null 2>&1; then
+      git fetch --quiet origin || say "couldn't fetch origin; branching from what's here"
+    fi
+    if [ -z "$arg" ]; then
+      can_ask || die "name the branch" "example: wk new fix-loans"
+      while :; do
+        printf 'Name for the new branch (Enter to cancel): ' >&2
+        read -r arg || exit 1
+        [ -n "$arg" ] || exit 0
+        problem=$(new_name_problem "$arg")
+        [ -z "$problem" ] && break
+        echo "    $problem" >&2
+      done
+    else
+      problem=$(new_name_problem "$arg")
+      [ -z "$problem" ] || die "$problem"
+    fi
+    create "$(slug "$arg")" "$arg" "$(default_base)"
+    open_workspace "$path" "" "${up:-1}"
     ;;
   branch)
-    [ -n "$arg" ] || die "usage: wk branch <branch>"
+    if [ -z "$arg" ]; then
+      can_ask || die "name the branch" "example: wk branch feat/export"
+      git fetch --quiet origin 2>/dev/null || true
+      choices=$(all_branches | head -25)
+      [ -n "$choices" ] || die "this repo has no branches yet"
+      arg=$(choose "Branch" "$choices") || exit 0
+    fi
+    case "$arg" in origin/*) arg=${arg#origin/} ;; esac
+    git check-ref-format --branch "$arg" >/dev/null 2>&1 || die "'$arg' isn't a valid branch name"
     path=$(path_of_branch "$arg")
     if [ -z "$path" ]; then
+      has_branch "$arg" || git ls-remote --exit-code --heads origin "$arg" >/dev/null 2>&1 || branch_missing "$arg"
       fetch_branch "$arg"
       create "$(slug "$arg")" "$arg" ""
     fi
@@ -263,19 +442,34 @@ case "$cmd" in
     ;;
   pr)
     need gh
+    gh auth status >/dev/null 2>&1 || die "gh isn't logged in" "run: gh auth login"
+    gh repo view --json name >/dev/null 2>&1 || die "gh can't find this repo on GitHub" "check: git remote -v"
     if [ -z "$arg" ]; then
-      gh pr list
-      printf 'PR number: '; read -r arg
+      can_ask || die "give a PR number" "example: wk pr 123"
+      list=$(gh pr list --limit 30 --json number,title,author \
+        -q '.[] | "  #\(.number)  \(.title)  (\(.author.login))"') || die "couldn't list PRs"
+      [ -n "$list" ] || die "no open PRs in this repo" "for a closed one: wk pr NUMBER"
+      echo "$list" >&2
+      while :; do
+        printf 'PR number (Enter to cancel): ' >&2
+        read -r arg || exit 1
+        [ -n "$arg" ] || exit 0
+        case "${arg#\#}" in ''|*[!0-9]*|0*) ;; *) break ;; esac
+        case "$arg" in *github.com/*/pull/*) break ;; esac
+        echo "    '$arg' isn't a PR number: type one from the list, like $(printf '%s\n' "$list" | awk 'NR == 1 { print $1 }')" >&2
+      done
     fi
-    arg=${arg#\#}
-    case "$arg" in ''|*[!0-9]*) die "PR must be a number" ;; esac
-    info=$(gh pr view "$arg" --json headRefName,isCrossRepository -q '"\(.isCrossRepository) \(.headRefName)"') \
-      || die "couldn't read PR $arg"
+    arg=$(pr_number "$arg")
+    info=$(gh pr view "$arg" --json state,isCrossRepository,headRefName \
+      -q '"\(.state) \(.isCrossRepository) \(.headRefName)"' 2>/dev/null) ||
+      die "there's no PR #$arg in $(gh repo view --json nameWithOwner -q .nameWithOwner)" "run 'wk pr' to pick from open PRs"
+    state=${info%% *}; info=${info#* }
+    [ "$state" = OPEN ] || say "PR #$arg is $(printf '%s' "$state" | tr '[:upper:]' '[:lower:]'); opening it anyway"
     branch=${info#* }
     if [ "${info%% *}" = true ]; then # from a fork: its branch isn't on origin
       branch="pr-$arg"
       path=$(path_of_branch "$branch")
-      [ -n "$path" ] || git fetch --quiet origin "pull/$arg/head:$branch" || die "couldn't fetch PR $arg"
+      [ -n "$path" ] || git fetch --quiet origin "pull/$arg/head:$branch" || die "couldn't fetch PR #$arg"
     else
       path=$(path_of_branch "$branch")
       [ -n "$path" ] || fetch_branch "$branch"
@@ -288,17 +482,28 @@ case "$cmd" in
     open_workspace "$path" "$arg" "${up:-0}"
     ;;
   ls)
-    echo "Open workspaces:"
-    tm list-sessions -F '  #{session_name}' 2>/dev/null || echo "  none"
     echo "Worktrees of $repo:"
     git worktree list | sed 's/^/  /'
+    echo "Open workspaces:"
+    tm list-sessions -F '  #{session_name}' 2>/dev/null | grep . || echo "  none"
     ;;
   rm)
-    [ -n "$arg" ] || die "usage: wk rm <worktree name> (see: wk ls)"
-    case "$arg" in *[!a-z0-9-]*) die "use the worktree's folder name, as shown by: wk ls" ;; esac
+    names=$(ls -1 "$main/.claude/worktrees" 2>/dev/null || true)
+    [ -n "$names" ] || die "$repo has no worktrees to remove"
+    if [ -z "$arg" ]; then
+      can_ask || die "name the worktree" "see them with: wk ls"
+      arg=$(choose "Remove which" "$names") || exit 0
+    fi
+    printf '%s\n' "$names" | grep -qxF -- "$arg" ||
+      die "no worktree named '$arg'" "worktrees: $(printf '%s\n' "$names" | paste -sd ' ' - | sed 's/ /, /g')"
     path="$main/.claude/worktrees/$arg"
-    [ -d "$path" ] || die "no worktree at $path"
-    wk_remove "$arg" "$path" || die "not removed"
+    if [ -z "$yes" ]; then
+      can_ask || die "add --yes to remove without asking"
+      printf 'Remove %s (%s): its app, workspace and worktree? [y/N] ' "$arg" "$(git -C "$path" branch --show-current 2>/dev/null)" >&2
+      read -r answer || exit 1
+      case "$answer" in y|Y|yes) ;; *) echo "Kept $arg." >&2; exit 0 ;; esac
+    fi
+    wk_remove "$arg" "$path" || die "$arg was not removed"
     say "removed $arg"
     # Last, because this may be the session we're running in.
     tm list-sessions -F '#{session_name}' 2>/dev/null | while read -r s; do
